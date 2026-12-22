@@ -1,0 +1,223 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DHT.h>
+
+const char* ssid = "YOUR_WIFI_NAME";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+#define RELAY_PIN 23
+#define PIR_PIN 27
+#define LDR_PIN 34
+#define DHT_PIN 4
+#define DHT_TYPE DHT11
+
+// Confirm relay input compatibility and trigger polarity
+// before enabling this output.
+#define RELAY_ACTIVE_LOW true
+
+WebServer server(80);
+DHT dht(DHT_PIN, DHT_TYPE);
+
+bool fanOn = false;
+
+const char webpage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Cooler</title>
+<style>
+body {
+  font-family: Arial;
+  background: #101827;
+  color: white;
+  text-align: center;
+  margin: 0;
+  padding: 20px;
+}
+.card {
+  background: #1e293b;
+  padding: 20px;
+  margin: 14px auto;
+  border-radius: 16px;
+  max-width: 420px;
+}
+h1 { color: #38bdf8; }
+.data {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.value { font-size: 25px; font-weight: bold; }
+button {
+  padding: 15px 25px;
+  border: 0;
+  border-radius: 10px;
+  color: white;
+  font-size: 17px;
+  margin: 8px;
+}
+.on { background: #16a34a; }
+.off { background: #dc2626; }
+</style>
+</head>
+<body>
+
+<h1>SMART COOLER</h1>
+<p>ESP32 Wi-Fi Controller</p>
+
+<div class="card">
+<h2>Environment Monitoring</h2>
+<div class="data">
+<div>
+<p>Temperature</p>
+<div class="value" id="temp">-- °C</div>
+</div>
+<div>
+<p>Humidity</p>
+<div class="value" id="hum">-- %</div>
+</div>
+<div>
+<p>PIR Motion</p>
+<div class="value" id="pir">--</div>
+</div>
+<div>
+<p>Light Level</p>
+<div class="value" id="ldr">--</div>
+</div>
+</div>
+</div>
+
+<div class="card">
+<h2>Fan Control</h2>
+<p id="fan">Loading...</p>
+<button class="on" onclick="control('on')">FAN ON</button>
+<button class="off" onclick="control('off')">FAN OFF</button>
+</div>
+
+<p id="connection">Connecting...</p>
+
+<script>
+async function control(state) {
+  try {
+    await fetch('/fan?state=' + state);
+    update();
+  } catch(e) {
+    document.getElementById('connection').innerText =
+      'Connection error';
+  }
+}
+
+async function update() {
+  try {
+    const response = await fetch('/api');
+    const d = await response.json();
+
+    document.getElementById('temp').innerText =
+      d.temp + ' °C';
+    document.getElementById('hum').innerText =
+      d.hum + ' %';
+    document.getElementById('pir').innerText =
+      d.pir ? 'Motion' : 'No motion';
+    document.getElementById('ldr').innerText = d.ldr;
+    document.getElementById('fan').innerText =
+      d.fan ? 'FAN ON' : 'FAN OFF';
+
+    document.getElementById('connection').innerText =
+      'ESP32 connected';
+  } catch(e) {
+    document.getElementById('connection').innerText =
+      'ESP32 disconnected';
+  }
+}
+
+setInterval(update, 2000);
+update();
+</script>
+</body>
+</html>
+)rawliteral";
+
+void setFan(bool state) {
+  fanOn = state;
+  // This output must use a verified compatible driver.
+  digitalWrite(RELAY_PIN,
+    RELAY_ACTIVE_LOW
+      ? (state ? LOW : HIGH)
+      : (state ? HIGH : LOW));
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIR_PIN, INPUT);
+  pinMode(LDR_PIN, INPUT);
+
+  // Keep relay output inactive at startup.
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  dht.begin();
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.print("Open this address: ");
+  Serial.println(WiFi.localIP());
+
+  server.on("/", []() {
+    server.send_P(200, "text/html", webpage);
+  });
+
+  server.on("/fan", []() {
+    if (!server.hasArg("state")) {
+      server.send(400, "text/plain", "Missing state");
+      return;
+    }
+
+    String state = server.arg("state");
+
+    if (state == "on") {
+      setFan(true);
+    } else if (state == "off") {
+      setFan(false);
+    } else {
+      server.send(400, "text/plain", "Invalid state");
+      return;
+    }
+
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api", []() {
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+
+    String json = "{";
+    json += "\"temp\":" +
+      String(isnan(t) ? -1 : t, 1) + ",";
+    json += "\"hum\":" +
+      String(isnan(h) ? -1 : h, 1) + ",";
+    json += "\"pir\":" +
+      String(digitalRead(PIR_PIN)) + ",";
+    json += "\"ldr\":" +
+      String(analogRead(LDR_PIN)) + ",";
+    json += "\"fan\":" +
+      String(fanOn ? "true" : "false");
+    json += "}";
+
+    server.send(200, "application/json", json);
+  });
+
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+}
